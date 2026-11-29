@@ -3,6 +3,7 @@ package stats
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -56,12 +57,34 @@ func (db *StatDb) AddTorrentStats(ts int64, event int64, torrentStats []*Torrent
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	for _, torrentStat := range torrentStats {
-		json.NewEncoder(db.file).Encode(Stat{
-			Ts:    ts,
-			Event: event,
-			Data:  torrentStat,
-		})
+		_ = encodeTorrentStat(json.NewEncoder(db.file), ts, event, torrentStat)
 	}
+}
+
+// AppendTorrentStats adds one JSON line per record to the stats file.
+func AppendTorrentStats(filename string, ts, event int64, records []*TorrentStat) (err error) {
+	if len(records) == 0 {
+		return nil
+	}
+	file, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_APPEND, constants.PERM)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, file.Close())
+	}()
+
+	encoder := json.NewEncoder(file)
+	for _, record := range records {
+		if err := encodeTorrentStat(encoder, ts, event, record); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func encodeTorrentStat(encoder *json.Encoder, ts, event int64, record *TorrentStat) error {
+	return encoder.Encode(Stat{Ts: ts, Event: event, Data: record})
 }
 
 func (db *StatDb) ShowTrafficStats(client string) {

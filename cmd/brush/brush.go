@@ -44,7 +44,7 @@ func init() {
 	cmd.RootCmd.AddCommand(command)
 }
 
-func brush(cmd *cobra.Command, args []string) (err error) {
+func brush(_ *cobra.Command, args []string) error {
 	clientName := args[0]
 	sitenames := config.ParseGroupAndOtherNamesWithoutDeduplicate(args[1:]...)
 	clientInstance, err := client.CreateClient(clientName)
@@ -67,13 +67,9 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 	cntSkipSite := int64(0)
 	cntAddTorrents := int64(0)
 	cntDeleteTorrents := int64(0)
-	var statDb *stats.StatDb
-	if config.Get().BrushEnableStats {
-		statDb, err = stats.NewDb(filepath.Join(config.ConfigDir, config.STATS_FILENAME))
-		if err != nil {
-			log.Warnf("Failed to create stats db: %v.", err)
-		}
-	}
+	recordStats := !dryRun && config.Get().BrushEnableStats
+	statsFilename := filepath.Join(config.ConfigDir, config.STATS_FILENAME)
+	var snapshot *torrentSnapshot
 
 	for i, sitename := range sitenames {
 		siteInstance, err := site.CreateSite(sitename)
@@ -89,8 +85,7 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 		}
 		noadd := !force && status.NoAdd
 		var siteTorrents []*site.Torrent
-		if status.UploadSpeedLimit > 0 && (status.UploadSpeedLimit < strategy.SLOW_UPLOAD_SPEED ||
-			(float64(status.UploadSpeed)/float64(status.UploadSpeedLimit)) >= strategy.BANDWIDTH_FULL_PERCENT) {
+		if uploadBandwidthFull(status) {
 			log.Printf(
 				"Client %s upload bandwidth is already full (Up speed/limit: %s/s/%s/s). Do not fetch site new torrents\n",
 				clientInstance.GetName(),
@@ -108,10 +103,12 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			}
 		}
 
-		clientTorrents, err := clientInstance.GetTorrents("", config.BRUSH_CAT, true)
-		if err != nil {
-			log.Printf("Failed to get client %s torrents: %v ", clientInstance.GetName(), err)
-			continue
+		if snapshot == nil {
+			snapshot, err = loadTorrentSnapshot(clientInstance)
+			if err != nil {
+				log.Printf("Failed to get client %s torrents: %v ", clientInstance.GetName(), err)
+				continue
+			}
 		}
 		brushSiteOption := strategy.GetBrushSiteOptions(siteInstance, util.Now())
 		brushMaxTorrents := clientInstance.GetClientConfig().BrushMaxTorrents
@@ -120,11 +117,29 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			brushMaxTorrents = int64(p * float64(clientInstance.GetClientConfig().BrushMaxTorrents))
 		}
 
-		currentTorrents := len(getTorrentsOfSite(clientTorrents, sitename))
-		brushSiteOption.AllowAddTorrents = brushMaxTorrents - int64(currentTorrents)
-		log.Printf("Site %s already have %d torrents, max %d, allow %d", sitename,
-			len(getTorrentsOfSite(clientTorrents, sitename)), brushMaxTorrents, brushSiteOption.AllowAddTorrents)
+		currentTorrents := snapshot.countsBySite[sitename]
+		brushSiteOption.AllowAddTorrents = brushMaxTorrents - currentTorrents
 		brushClientOption := strategy.GetBrushClientOptions(clientInstance)
+		result := strategy.Decide(status, snapshot.torrents, siteTorrents, brushSiteOption, brushClientOption)
+		if !dryRun && len(result.DeleteTorrents) > 0 {
+			// The cached snapshot may predate a category change in the client.
+			status, snapshot, err = refreshTorrentSnapshot(clientInstance)
+			if err != nil {
+				log.Warnf("Failed to refresh client %s before deleting torrents: %v", clientInstance.GetName(), err)
+				continue
+			}
+			noadd = !force && status.NoAdd
+			availableSiteTorrents := siteTorrents
+			if noadd || uploadBandwidthFull(status) {
+				availableSiteTorrents = nil
+			}
+			currentTorrents = snapshot.countsBySite[sitename]
+			brushSiteOption.AllowAddTorrents = brushMaxTorrents - currentTorrents
+			brushSiteOption.Now = util.Now()
+			result = strategy.Decide(status, snapshot.torrents, availableSiteTorrents, brushSiteOption, brushClientOption)
+		}
+		log.Printf("Site %s already have %d torrents, max %d, allow %d", sitename,
+			currentTorrents, brushMaxTorrents, brushSiteOption.AllowAddTorrents)
 		log.Printf(
 			"Brush Options: minDiskSpace=%v, slowUploadSpeedTier=%v, torrentUploadSpeedLimit=%v/s,"+
 				" maxDownloadingTorrents=%d, maxTorrents=%d, minRatio=%f",
@@ -135,12 +150,11 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			brushClientOption.MaxTorrents,
 			brushClientOption.MinRatio,
 		)
-		result := strategy.Decide(status, clientTorrents, siteTorrents, brushSiteOption, brushClientOption)
 		log.Printf(
 			"Current client %s torrents: %d; Download speed / limit: %s/s / %s/s; "+
 				"Upload speed / limit: %s/s / %s/s;Free disk space: %s;",
 			clientInstance.GetName(),
-			len(clientTorrents),
+			len(snapshot.torrents),
 			util.BytesSize(float64(status.DownloadSpeed)),
 			util.BytesSize(float64(status.DownloadSpeedLimit)),
 			util.BytesSize(float64(status.UploadSpeed)),
@@ -158,14 +172,13 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			result.Msg,
 		)
 
+		attemptedWrite := false
 		// delete
 		var deleteTorrentStats []*stats.TorrentStat
 		var deleteTorrentInfoHashes []string
 		log.Printf("Delete torrents:")
 		for _, torrent := range result.DeleteTorrents {
-			clientTorrent := *util.FindInSlice(clientTorrents, func(t *client.Torrent) bool {
-				return t.InfoHash == torrent.InfoHash
-			})
+			clientTorrent := snapshot.byHash[torrent.InfoHash]
 			// double check
 			if clientTorrent == nil || clientTorrent.Category != config.BRUSH_CAT {
 				log.Warnf("Invalid torrent deletion target: %s", torrent.InfoHash)
@@ -180,27 +193,32 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 				util.BytesSize(float64(clientTorrent.Downloaded)/float64(duration)),
 				util.BytesSize(float64(clientTorrent.Uploaded)/float64(duration)),
 			)
-			deleteTorrentStats = append(deleteTorrentStats, &stats.TorrentStat{
-				Client:     clientInstance.GetName(),
-				Site:       clientTorrent.GetSiteFromTag(),
-				InfoHash:   clientTorrent.InfoHash,
-				Category:   clientTorrent.Category,
-				Name:       clientTorrent.Name,
-				Atime:      clientTorrent.Atime,
-				Size:       clientTorrent.Size,
-				Uploaded:   clientTorrent.Uploaded,
-				Downloaded: clientTorrent.Downloaded,
-				Msg:        torrent.Msg,
-			})
+			if recordStats {
+				deleteTorrentStats = append(deleteTorrentStats, &stats.TorrentStat{
+					Client:     clientInstance.GetName(),
+					Site:       clientTorrent.GetSiteFromTag(),
+					InfoHash:   clientTorrent.InfoHash,
+					Category:   clientTorrent.Category,
+					Name:       clientTorrent.Name,
+					Atime:      clientTorrent.Atime,
+					Size:       clientTorrent.Size,
+					Uploaded:   clientTorrent.Uploaded,
+					Downloaded: clientTorrent.Downloaded,
+					Msg:        torrent.Msg,
+				})
+			}
 			deleteTorrentInfoHashes = append(deleteTorrentInfoHashes, clientTorrent.InfoHash)
 		}
-		if !dryRun {
+		if !dryRun && len(deleteTorrentInfoHashes) > 0 {
+			attemptedWrite = true
 			err := client.DeleteTorrentsAuto(clientInstance, deleteTorrentInfoHashes)
 			log.Printf("Delete torrents result: error=%v", err)
 			if err == nil {
 				cntDeleteTorrents += int64(len(deleteTorrentInfoHashes))
-				if statDb != nil {
-					statDb.AddTorrentStats(brushSiteOption.Now, 1, deleteTorrentStats)
+				if recordStats {
+					if err := stats.AppendTorrentStats(statsFilename, brushSiteOption.Now, 1, deleteTorrentStats); err != nil {
+						log.Warnf("Failed to append torrent stats: %v", err)
+					}
 				}
 			}
 		}
@@ -212,6 +230,7 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			if dryRun {
 				continue
 			}
+			attemptedWrite = true
 			err := clientInstance.ModifyTorrent(torrent.InfoHash, &client.TorrentOption{
 				DownloadSpeedLimit: strategy.STALL_DOWNLOAD_SPEED,
 			}, torrent.Meta)
@@ -225,6 +244,7 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 					clientInstance.GetName(), torrent.Name, torrent.InfoHash, torrent.Msg)
 			}
 			if !dryRun {
+				attemptedWrite = true
 				err := clientInstance.ResumeTorrents(util.Map(result.ResumeTorrents,
 					func(t strategy.AlgorithmOperationTorrent) string {
 						return t.InfoHash
@@ -240,12 +260,12 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			if dryRun {
 				continue
 			}
+			attemptedWrite = true
 			err := clientInstance.ModifyTorrent(torrent.InfoHash, nil, torrent.Meta)
 			log.Printf("Modify torrent result: error=%v", err)
 		}
 
 		// add
-		cndAddTorrents := 0
 		addedRootDirs := map[string]bool{}
 		for _, torrent := range result.AddTorrents {
 			log.Printf("Add site %s torrent to client %s: %s / %s / %v",
@@ -272,7 +292,6 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 				continue
 			}
 			log.Printf("torrent info: %s\n", tinfo.InfoHash)
-			cndAddTorrents++
 			tags := []string{client.GenerateTorrentTagFromSite(siteInstance.GetName())}
 			if tinfo.IsPrivate() {
 				tags = append(tags, config.PRIVATE_TAG)
@@ -286,19 +305,22 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 				Tags:             tags,
 				UploadSpeedLimit: siteInstance.GetSiteConfig().TorrentUploadSpeedLimitValue,
 			}
-			if !dryRun {
-				err = clientInstance.AddTorrent(torrentdata, torrentOption, torrent.Meta)
-				log.Printf("Add torrent result: error=%v", err)
-				if err == nil {
-					// Ideally, we should update local client cache to reflect the latest state,
-					// including the new added torrent. It requires a major re-work of client codes.
-					addedRootDirs[tinfo.RootDir] = true
-					cntAddTorrents++
-				}
+			attemptedWrite = true
+			err = clientInstance.AddTorrent(torrentdata, torrentOption, torrent.Meta)
+			log.Printf("Add torrent result: error=%v", err)
+			if err == nil {
+				addedRootDirs[tinfo.RootDir] = true
+				cntAddTorrents++
 			}
 		}
 
-		if len(result.AddTorrents) > 0 {
+		plannedAdditions := len(result.AddTorrents) > 0
+		if attemptedWrite || (!dryRun && plannedAdditions) {
+			// A site download can span a change to the client's _noadd tag.
+			snapshot = nil
+			clientInstance.PurgeCache()
+		}
+		if plannedAdditions {
 			cntSuccessSite++
 		} else {
 			cntSkipSite++
@@ -318,9 +340,7 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 			cntSkipSite += int64(len(sitenames) - 1 - i)
 			break
 		}
-		if i < len(sitenames)-1 && (len(result.AddTorrents) > 0 || len(result.ModifyTorrents) > 0 ||
-			len(result.DeleteTorrents) > 0 || len(result.StallTorrents) > 0) {
-			clientInstance.PurgeCache()
+		if i < len(sitenames)-1 && attemptedWrite {
 			util.Sleep(3)
 		}
 	}
@@ -333,12 +353,40 @@ func brush(cmd *cobra.Command, args []string) (err error) {
 	return nil
 }
 
-func getTorrentsOfSite(torrents []*client.Torrent, siteName string) []*client.Torrent {
-	var ret []*client.Torrent
-	for _, torrent := range torrents {
-		if torrent.GetSiteFromTag() == siteName {
-			ret = append(ret, torrent)
-		}
+func uploadBandwidthFull(status *client.Status) bool {
+	return status.UploadSpeedLimit > 0 && (status.UploadSpeedLimit < strategy.SLOW_UPLOAD_SPEED ||
+		float64(status.UploadSpeed)/float64(status.UploadSpeedLimit) >= strategy.BANDWIDTH_FULL_PERCENT)
+}
+
+type torrentSnapshot struct {
+	torrents     []*client.Torrent
+	byHash       map[string]*client.Torrent
+	countsBySite map[string]int64
+}
+
+func refreshTorrentSnapshot(instance client.Client) (*client.Status, *torrentSnapshot, error) {
+	instance.PurgeCache()
+	status, err := instance.GetStatus()
+	if err != nil {
+		return nil, nil, err
 	}
-	return ret
+	snapshot, err := loadTorrentSnapshot(instance)
+	return status, snapshot, err
+}
+
+func loadTorrentSnapshot(instance client.Client) (*torrentSnapshot, error) {
+	torrents, err := instance.GetTorrents("", config.BRUSH_CAT, true)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := &torrentSnapshot{
+		torrents:     torrents,
+		byHash:       make(map[string]*client.Torrent, len(torrents)),
+		countsBySite: make(map[string]int64),
+	}
+	for _, torrent := range torrents {
+		snapshot.byHash[torrent.InfoHash] = torrent
+		snapshot.countsBySite[torrent.GetSiteFromTag()]++
+	}
+	return snapshot, nil
 }

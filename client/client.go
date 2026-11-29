@@ -320,13 +320,14 @@ func GenerateNameWithMeta(name string, meta map[string]int64) string {
 	return str
 }
 
+var torrentNameMetaRegex = regexp.MustCompile(`^(?P<name>.*?)__meta.(?P<meta>[._a-zA-Z0-9]+)$`)
+
 func ParseMetaFromName(fullname string) (name string, meta map[string]int64) {
-	metaStrReg := regexp.MustCompile(`^(?P<name>.*?)__meta.(?P<meta>[._a-zA-Z0-9]+)$`)
-	metaStrMatch := metaStrReg.FindStringSubmatch(fullname)
+	metaStrMatch := torrentNameMetaRegex.FindStringSubmatch(fullname)
 	if metaStrMatch != nil {
-		name = metaStrMatch[metaStrReg.SubexpIndex("name")]
+		name = metaStrMatch[torrentNameMetaRegex.SubexpIndex("name")]
 		meta = map[string]int64{}
-		ms := metaStrMatch[metaStrReg.SubexpIndex("meta")]
+		ms := metaStrMatch[torrentNameMetaRegex.SubexpIndex("meta")]
 		metas := strings.Split(ms, ".")
 		for _, s := range metas {
 			kvs := strings.Split(s, "_")
@@ -680,17 +681,25 @@ func PrintTorrents(output io.Writer, torrents []*Torrent, filter string, showSum
 // The second ones has other xseed torrent of same content path.
 func FilterTorrentsXseed(clientInstance Client, torrents []*Torrent) (
 	torrentsNoXseed, torrentsXseed []*Torrent, err error) {
+	deleteHashes := make(map[string]struct{}, len(torrents))
 	for _, t := range torrents {
-		sameContentPathTorrents, err := clientInstance.GetTorrentsByContentPath(t.ContentPath)
-		if err != nil {
-			return nil, nil, err
-		}
-		hasXseedTorrent := slices.ContainsFunc(sameContentPathTorrents, func(st *Torrent) bool {
-			return !slices.ContainsFunc(torrents, func(dt *Torrent) bool {
-				return dt.InfoHash == st.InfoHash
+		deleteHashes[t.InfoHash] = struct{}{}
+	}
+	preserveByPath := make(map[string]bool)
+	for _, t := range torrents {
+		preserveFiles, checked := preserveByPath[t.ContentPath]
+		if !checked {
+			sameContentPathTorrents, err := clientInstance.GetTorrentsByContentPath(t.ContentPath)
+			if err != nil {
+				return nil, nil, err
+			}
+			preserveFiles = slices.ContainsFunc(sameContentPathTorrents, func(other *Torrent) bool {
+				_, deleting := deleteHashes[other.InfoHash]
+				return !deleting
 			})
-		})
-		if hasXseedTorrent {
+			preserveByPath[t.ContentPath] = preserveFiles
+		}
+		if preserveFiles {
 			torrentsXseed = append(torrentsXseed, t)
 		} else {
 			torrentsNoXseed = append(torrentsNoXseed, t)
