@@ -7,8 +7,8 @@ import (
 )
 
 var (
-	VersionSuffix = "DEV" // e.g. DEV
-	VersionTag    = "v0.1.11"
+	VersionSuffix = "" // e.g. DEV
+	VersionTag    = "v0.2.0"
 	Version       = ""
 	Commit        = constants.NONE
 	Date          = "unknown"
