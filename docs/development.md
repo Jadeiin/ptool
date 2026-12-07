@@ -6,6 +6,8 @@
 - 新增 BT 客户端时，在 `internal/client` 下实现适配器，并在 `internal/app` 注册构造函数。新增站点平台时，采用同样的方式实现 `internal/site` 的接口。使用现有平台的内置站点在 `internal/site/catalog` 添加模板。
 - 刷流、辅种、CookieCloud、批量下载和发布的流程分别位于 `internal/brush`、`internal/xseed`、`internal/cookiecloud` 和 `internal/site/workflow`。种子文件操作在 `internal/torrent`。
 
+项目级工具链由根目录的 `mise.toml` 管理，可执行 `mise install` 安装对应版本的 `go` 与 `goreleaser`。
+
 ```sh
 go test ./...
 go test -race ./...

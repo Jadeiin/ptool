@@ -248,16 +248,16 @@ func (npclient *Site) DownloadTorrentById(ctx context.Context, id string) ([]byt
 			passkey = npclient.SiteConfig.Passkey
 		} else if npclient.digitHashPasskey != "" {
 			passkey = npclient.digitHashPasskey
-		} else if npclient.dlExtraParamsErr == nil { // only try to fetch passkey once
+		} else {
 			digitHash, err := npclient.getDigithash(ctx, id)
 			if cancelErr := ctx.Err(); cancelErr != nil {
 				return nil, "", cancelErr
 			}
-			npclient.digitHashPasskey, npclient.dlExtraParamsErr = digitHash, err
-			if npclient.dlExtraParamsErr != nil {
+			if err != nil {
 				log.Warnf("Failed to get site passkey. torrent download may fail")
 			} else {
-				passkey = npclient.digitHashPasskey
+				npclient.digitHashPasskey = digitHash
+				passkey = digitHash
 				log.Infof(`Found site passkey. Add the passkey = "%s" line to site config block of ptool.toml `+
 					`to speed up the next visit`, passkey)
 			}
