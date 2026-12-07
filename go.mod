@@ -1,6 +1,6 @@
 module github.com/sagan/ptool
 
-go 1.27.4
+go 1.27.0
 
 require (
 	github.com/KarpelesLab/reflink v1.0.2
