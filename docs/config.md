@@ -203,4 +203,4 @@ sites = ["keepfrds"]  # 可选，限制只同步指定站点
 
 ## 完整示例
 
-参考项目中的 `config/ptool.example.toml` 文件。
+查看仓库中的 [TOML 配置示例](../internal/config/ptool.example.toml)，或运行 `ptool config example --format toml`。
