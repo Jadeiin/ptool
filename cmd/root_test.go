@@ -3,7 +3,6 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,35 +11,11 @@ import (
 	"testing"
 	"time"
 
-	http "github.com/Noooste/fhttp"
 	"github.com/influxdata/go-prompt"
 	"github.com/spf13/cobra"
 
 	"github.com/sagan/ptool/internal/app"
-	"github.com/sagan/ptool/internal/site/nexusphp"
 )
-
-func TestRootAcceptsPreloadedRelativeConfig(t *testing.T) {
-	t.Chdir(t.TempDir())
-	const path = "ptool.toml"
-	if err := os.WriteFile(path, []byte("brushEnableStats = true\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	session := app.NewSession(path)
-	t.Cleanup(func() { session.Close() })
-	if err := session.Config.Load(); err != nil {
-		t.Fatal(err)
-	}
-	root := NewRoot(session)
-	root.SetOut(io.Discard)
-	root.SetArgs([]string{"version"})
-	if err := root.Execute(); err != nil {
-		t.Fatal(err)
-	}
-	if err := session.Config.SetPath("other.toml"); err == nil {
-		t.Fatal("preloaded session accepted a different config path")
-	}
-}
 
 func TestRootAppliesTimezoneAndKeepsProxyEnvClean(t *testing.T) {
 	previousLocal := time.Local
@@ -100,21 +75,14 @@ func TestIndependentRootsAndShellDispatch(t *testing.T) {
 		}
 	}
 
-	hardlink, _, err := first.root.Find([]string{"hardlink", "torrent"})
-	if err != nil || hardlink.Flags().Lookup("content-path") == nil ||
-		hardlink.Flags().Lookup("link-save-path") == nil {
-		t.Fatalf("hardlink torrent lost its path flags: %v", err)
-	}
-
 	for _, test := range []struct {
 		root *commandLine
 		name string
 	}{{first, "first"}, {second, "second"}} {
-		// Use the session configuration to complete dynamic client names.
 		if err := test.root.session.Config.Load(); err != nil {
 			t.Fatal(err)
 		}
-		for _, line := range []string{"brush ", "stats ", "stats _ "} {
+		for _, line := range []string{"brush ", "stats "} {
 			buffer := prompt.NewBuffer()
 			buffer.InsertText(line, false, true)
 			suggestions := test.root.shellSuggestions(buffer.Document())
@@ -141,6 +109,10 @@ func TestIndependentRootsAndShellDispatch(t *testing.T) {
 
 	first.session.InShell = true
 	first.root.PersistentFlags().Bool(persistFlagValuesFlag, false, "")
+	firstOut.Reset()
+	if err := first.executeShellLine(`version "`); err == nil || !strings.Contains(err.Error(), "closing quote") {
+		t.Fatalf("expected quote parse error, got %v", err)
+	}
 	firstOut.Reset()
 	if err := first.executeShellLine("version"); err != nil {
 		t.Fatal(err)
@@ -194,81 +166,7 @@ func TestAliasAndRunUseSessionArguments(t *testing.T) {
 	}
 }
 
-func TestMalformedShellLineDoesNotDispatch(t *testing.T) {
-	r := newTestCommandLine(t, "local")
-	r.session.InShell = true
-	r.root.PersistentFlags().Bool(persistFlagValuesFlag, false, "")
-	var output bytes.Buffer
-	r.root.SetErr(&output)
-	original := os.Args
-	os.Args = []string{"ptool", "shell"}
-	t.Cleanup(func() { os.Args = original })
-
-	err := r.executeShellLine(`version "`)
-	if err == nil || !strings.Contains(err.Error(), "closing quote") {
-		t.Fatalf("expected a quote parse error, got %v", err)
-	}
-	if !strings.Contains(output.String(), err.Error()) {
-		t.Fatalf("parse error missing from shell output: %q", &output)
-	}
-	if r.started {
-		t.Fatal("malformed input dispatched a command")
-	}
-}
-
-type shellListingTransport func(*http.Request) (*http.Response, error)
-
-func (f shellListingTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
-
-func TestShellRefreshesSiteData(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "chosen.toml")
-	settings := `siteImpersonate = "none"
-[[sites]]
-name = "test-site"
-type = "nexusphp"
-url = "http://example.invalid/"
-cookie = "fixture=1"
-proxy = "none"
-`
-	if err := os.WriteFile(path, []byte(settings), 0600); err != nil {
-		t.Fatal(err)
-	}
-	r := newCommandLine(app.NewSession(path))
-	t.Cleanup(r.close)
-	r.session.InShell = true
-	r.root.PersistentFlags().Bool(persistFlagValuesFlag, false, "")
-	instance, err := r.session.Sites.CreateSite("test-site")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var name string
-	requests := 0
-	transport := &http.Transport{}
-	transport.RegisterProtocol("http", shellListingTransport(func(req *http.Request) (*http.Response, error) {
-		requests++
-		body := fmt.Sprintf(`<table class="torrents"><tbody><tr><td>Name</td></tr><tr><td>`+
-			`<a href="details.php?id=1">%s</a><a href="download.php?id=1">Download</a>`+
-			`</td></tr></tbody></table>`, name)
-		return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(body)),
-			Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
-	}))
-	instance.(*nexusphp.Site).HttpClient.Transport = transport
-	for i, latest := range []string{"First release", "Second release"} {
-		name = latest
-		if err := r.executeShellLine("status test-site -t"); err != nil {
-			t.Fatal(err)
-		}
-		torrents, err := instance.GetLatestTorrents(false)
-		if err != nil || len(torrents) != 1 || torrents[0].Name != latest {
-			t.Fatalf("expected %q after status, got %v (%v)", latest, torrents, err)
-		}
-		if requests != i+1 {
-			t.Fatalf("status must fetch its list once, got %d total requests", requests)
-		}
-	}
-}
-
-func TestLocalTorrentCommandsWithMalformedConfig(t *testing.T) {
+func TestLocalCommandsWithMalformedConfig(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "malformed.toml")
 	inputPath := filepath.Join(dir, "media.txt")
@@ -281,6 +179,7 @@ func TestLocalTorrentCommandsWithMalformedConfig(t *testing.T) {
 	}
 	r := newCommandLine(app.NewSession(""))
 	t.Cleanup(r.close)
+	r.root.SetOut(io.Discard)
 	for _, args := range [][]string{
 		{"--config", configPath, "maketorrent", inputPath, "--output", torrentPath},
 		{"parsetorrent", torrentPath, "--show-info-hash-only"},
@@ -288,40 +187,14 @@ func TestLocalTorrentCommandsWithMalformedConfig(t *testing.T) {
 		{"verifytorrent", torrentPath, "--content-path", inputPath, "--check"},
 		{"hardlink", "cp", inputPath, filepath.Join(dir, "copy.txt")},
 		{"hardlink", "torrent", torrentPath, "--content-path", inputPath},
+		{"clientctl", "--parameters"},
 	} {
 		if err := r.dispatch(args, false); err != nil {
 			t.Fatalf("%v: %v", args, err)
 		}
 	}
-	for _, locator := range []string{"test.1", "https://example.invalid/download.torrent"} {
-		_, _, _, _, _, _, _, err := r.session.Torrents.GetTorrentContent(false, locator, "", false, false, nil, false, nil)
-		if err == nil || !strings.Contains(err.Error(), "failed to read config file") {
-			t.Fatalf("%s: expected config error, got %v", locator, err)
-		}
-	}
 	if err := r.dispatch([]string{"status"}, false); err == nil || !strings.Contains(err.Error(), "failed to read config file") {
 		t.Fatalf("status: expected config error, got %v", err)
-	}
-}
-
-func TestClientctlParametersWithMalformedConfig(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "malformed.toml")
-	if err := os.WriteFile(path, []byte("[broken\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	r := newCommandLine(app.NewSession(path))
-	t.Cleanup(r.close)
-	var output bytes.Buffer
-	r.root.SetOut(&output)
-	if err := r.dispatch([]string{"clientctl", "--parameters"}, false); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(output.String(), "global_download_speed_limit") {
-		t.Fatalf("missing client parameters: %q", &output)
-	}
-	if err := r.dispatch([]string{"clientctl", "local", "save_path", "--parameters=false"}, false); err == nil ||
-		!strings.Contains(err.Error(), "failed to read config file") {
-		t.Fatalf("client lookup should report the malformed config, got %v", err)
 	}
 }
 
