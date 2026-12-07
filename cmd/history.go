@@ -8,8 +8,9 @@ import (
 
 	"github.com/gofrs/flock"
 	"github.com/natefinch/atomic"
-	"github.com/sagan/ptool/constants"
 	log "github.com/sirupsen/logrus"
+
+	"github.com/sagan/ptool/internal/constants"
 )
 
 // direct construct, only filename field needed
@@ -111,10 +112,12 @@ func (sh *ShellHistoryStruct) Truncate(max int) {
 		sh.reset()
 		os.Remove(sh.filename)
 	} else { // cnt > max > 0, re-write history file
-		ok, err := flock.New(sh.filename).TryLock()
+		lock := flock.New(sh.filename)
+		ok, err := lock.TryLock()
 		if err != nil || !ok {
 			return
 		}
+		defer lock.Close()
 		history, err := sh.readHistoryFile()
 		if err != nil || len(history) <= max {
 			return

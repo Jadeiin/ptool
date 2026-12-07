@@ -36,6 +36,7 @@
 - [站点功能](./docs/site.md) - PT 站点相关功能
 - [CookieCloud](./docs/cookiecloud.md) - CookieCloud 同步功能
 - [交互式终端](./docs/shell.md) - 交互式 shell 和其他功能
+- [开发指南](./docs/development.md) - 代码布局、命令注册和测试
 
 ## 快速开始
 

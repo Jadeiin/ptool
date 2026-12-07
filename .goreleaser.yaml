@@ -23,7 +23,7 @@ builds:
       - goos: linux
         goarch: 386
     ldflags:
-      - -s -w -X github.com/sagan/ptool/version.Version={{.Version}} -X github.com/sagan/ptool/version.Commit={{.Commit}} -X github.com/sagan/ptool/version.Date={{.Date}} -X main.builtBy=goreleaser
+      - -s -w -X github.com/sagan/ptool/internal/version.Version={{.Version}} -X github.com/sagan/ptool/internal/version.Commit={{.Commit}} -X github.com/sagan/ptool/internal/version.Date={{.Date}} -X main.builtBy=goreleaser
 archives:
   - formats: [zip]
     # this name template makes the OS and Arch compatible with the results of uname.

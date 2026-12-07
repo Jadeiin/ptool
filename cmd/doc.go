@@ -69,10 +69,6 @@
 //
 // # Registering Commands
 //
-// Sub-commands are registered in their respective sub-packages using init()
-// functions that call cmd.RootCmd.AddCommand(). Each sub-package should be
-// imported anonymously in cmd/all package to ensure registration.
-//
-// For more information about individual commands, see the documentation
-// for specific sub-packages or run 'ptool <command> -h'.
+// NewRoot constructs the command tree. Each parent attaches the commands
+// returned by its feature packages. Flags and completions belong to that tree.
 package cmd
